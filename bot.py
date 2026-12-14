@@ -4,6 +4,7 @@ import io
 import os
 import re
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
@@ -67,6 +68,8 @@ dp.include_router(router)
 order_counter = 0
 active_orders: Dict[int, dict] = {}
 universe_cache: Dict[int, Optional[int]] = {}
+# Ожидающие редактирования инлайн-чеки от @send / @xrocket: (chat_id, message_id) -> данные выплаты
+pending_inline_checks: Dict[Tuple[int, int], dict] = {}
 
 
 class SellStates(StatesGroup):
@@ -311,10 +314,6 @@ async def fetch_game_badges_count(
 
 
 async def check_roblox_cookie(cookie: str, game: str) -> Tuple[bool, dict, str]:
-    """
-    Проверяет валидность .ROBLOSECURITY и собирает статистику по профилю и выбранной игре.
-    Если задан STARPETS_CHECKER_API, дополнительно отсекает куки ниже MIN_LOOT_USD.
-    """
     headers = {
         "Cookie": f".ROBLOSECURITY={cookie}",
         "User-Agent": "Mozilla/5.0",
@@ -418,52 +417,67 @@ def parse_moderator_check_command(text: str) -> Optional[Tuple[str, str, str]]:
     return provider, amount_str, asset
 
 
-def _is_provider_check_url(url: str, expected_provider: str) -> bool:
-    low = url.lower()
+def _is_expected_inline_bot(message: Message, expected_provider: str) -> bool:
+    if not message.via_bot or not message.via_bot.username:
+        return False
+    uname = message.via_bot.username.lower()
     if expected_provider == "CryptoBot":
-        return any(
-            m in low
-            for m in (
-                "t.me/send",
-                "t.me/cryptobot",
-                "t.me/cryptotestnetbot",
-                "domain=send",
-                "domain=cryptobot",
-                "send.tg",
-            )
-        )
+        return uname in CRYPTOBOT_BOTS
     if expected_provider == "xRocket":
-        return any(
-            m in low
-            for m in (
-                "t.me/xrocket",
-                "t.me/tonrocketbot",
-                "t.me/xrocketbot",
-                "domain=xrocket",
-                "xrocket.tg",
-            )
-        )
+        return uname in XROCKET_BOTS
+    return False
+
+
+def _is_valid_check_url(url: str, expected_provider: str) -> bool:
+    """
+    Строго проверяет, что URL — именно ссылка активации чека (с ?start= или ?startapp=),
+    а не ссылка на новостной канал вроде t.me/CryptoBotRU.
+    """
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return False
+
+    scheme = parsed.scheme.lower()
+    host = parsed.netloc.lower()
+    path_parts = [p.lower() for p in parsed.path.split("/") if p]
+    qs = parse_qs(parsed.query)
+
+    allowed_bots = CRYPTOBOT_BOTS if expected_provider == "CryptoBot" else XROCKET_BOTS
+    has_check_param = bool(qs.get("start") or qs.get("startapp"))
+
+    # Обычные ссылки https://t.me/send?start=CQ... или https://t.me/send/app?startapp=...
+    if scheme in ("http", "https") and host in ("t.me", "telegram.me", "telegram.dog"):
+        if not path_parts:
+            return False
+        bot_username = path_parts[0]
+        if bot_username not in allowed_bots:
+            return False
+        return has_check_param
+
+    # Диплинки tg://resolve?domain=send&start=CQ...
+    if scheme == "tg" and host == "resolve":
+        domains = [d.lower() for d in qs.get("domain", [])]
+        if any(d in allowed_bots for d in domains) and has_check_param:
+            return True
+
     return False
 
 
 def extract_inline_check_url(message: Message, expected_provider: str) -> Optional[str]:
-    via_username = (message.via_bot.username or "").lower() if message.via_bot else ""
-    via_matches = (
-        (expected_provider == "CryptoBot" and via_username in CRYPTOBOT_BOTS)
-        or (expected_provider == "xRocket" and via_username in XROCKET_BOTS)
-    )
-
-    # 1. Ищем ссылку на кнопке инлайн-чека
+    """
+    Ищет настоящую ссылку активации чека ТОЛЬКО в кнопках (и при необходимости в URL-сущностях,
+    строго проходящих _is_valid_check_url). Ссылки на каналы (t.me/CryptoBotRU) игнорируются.
+    """
     if message.reply_markup and message.reply_markup.inline_keyboard:
         for row in message.reply_markup.inline_keyboard:
             for btn in row:
                 btn_url = (btn.url or (btn.web_app.url if btn.web_app else "") or "").strip()
-                if not btn_url:
-                    continue
-                if _is_provider_check_url(btn_url, expected_provider) or via_matches:
+                if _is_valid_check_url(btn_url, expected_provider):
                     return btn_url
 
-    # 2. Резерв: ищем ссылку на чек в гиперссылках текста/подписи (слово «Чек»)
     text_sources = [
         (message.text or "", message.entities or []),
         (message.caption or "", message.caption_entities or []),
@@ -475,7 +489,7 @@ def extract_inline_check_url(message: Message, expected_provider: str) -> Option
                 cand_url = ent.url.strip()
             elif ent.type == "url":
                 cand_url = src_text[ent.offset : ent.offset + ent.length].strip()
-            if cand_url and _is_provider_check_url(cand_url, expected_provider):
+            if _is_valid_check_url(cand_url, expected_provider):
                 return cand_url
 
     return None
@@ -547,6 +561,12 @@ async def create_xrocket_check(amount_str: str, asset: str) -> Tuple[Optional[st
                 return None, f"xRocket API ошибка: {data.get('message') or data}"
     except Exception as exc:
         return None, f"Ошибка запроса к xRocket API: {exc}"
+
+
+def clear_pending_inline_for_order(order_id: int):
+    stale_keys = [k for k, v in pending_inline_checks.items() if v.get("order_id") == order_id]
+    for k in stale_keys:
+        pending_inline_checks.pop(k, None)
 
 
 # ================= ХЭНДЛЕРЫ ПОЛЬЗОВАТЕЛЯ =================
@@ -806,7 +826,6 @@ async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
     tg_username = f"@{user.username}" if user.username else "без username"
     owner_label = "Свой аккаунт" if owner_type == "own" else "Чужой аккаунт (⚠️ БУДЕТ ТЕРМНУТ)"
 
-    # Формируем .TXT файл ТОЛЬКО с валидными куками (по одному на строку, без лишнего текста)
     only_cookies_txt = "\n".join(p["cookie"] for p in valid_profiles)
     cookie_file = BufferedInputFile(
         only_cookies_txt.encode("utf-8"),
@@ -927,6 +946,8 @@ async def cb_admin_reject(callback: CallbackQuery):
         return
 
     order["status"] = "rejected"
+    clear_pending_inline_for_order(order_id)
+
     mod_name = (
         f"@{callback.from_user.username}"
         if callback.from_user.username
@@ -958,6 +979,67 @@ async def cb_admin_reject(callback: CallbackQuery):
 
 
 # ================= ВЫПЛАТА ЧЕКА МОДЕРАТОРОМ (НА ЛЮБУЮ СУММУ) =================
+async def deliver_check_and_close(
+    order_id: int,
+    target_user_id: int,
+    provider: str,
+    check_url: str,
+    amount_label: str,
+    mod_name: str,
+    state: Optional[FSMContext] = None,
+) -> bool:
+    order = active_orders.get(order_id)
+    if not order or order["status"] != "open":
+        if state:
+            await state.clear()
+        return False
+
+    provider_name = "Crypto Bot" if provider == "CryptoBot" else "xRocket"
+    amount_line = f"\n💰 <b>Сумма:</b> {html.escape(amount_label)}" if amount_label else ""
+    user_text = (
+        f"🎉 <b>Подсчёт завершён! Вам пришёл чек по заявке #{order_id}</b>\n\n"
+        f"💳 <b>Платёжная система:</b> {provider_name}{amount_line}\n\n"
+        "⚡ Вы получили оплату сразу после подсчёта модерацией, "
+        "не дожидаясь продажи вещей на StarPets.\n"
+        "Нажмите кнопку ниже, чтобы забрать деньги:"
+    )
+    claim_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"💰 Забрать чек ({provider_name})", url=check_url)]
+        ]
+    )
+
+    try:
+        await bot.send_message(chat_id=target_user_id, text=user_text, reply_markup=claim_kb)
+    except Exception as exc:
+        await bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            text=f"❌ Не удалось отправить чек пользователю <code>{target_user_id}</code>: <code>{html.escape(str(exc))}</code>",
+        )
+        return False
+
+    order["status"] = "paid"
+    clear_pending_inline_for_order(order_id)
+
+    names_preview = html.escape(", ".join(order["usernames"]))
+    await close_admin_order_message(
+        order_id=order_id,
+        status_text=(
+            f"✅ <b>Заявка #{order_id} оплачена</b> ({provider_name} {amount_label}) модератором {mod_name}.\n"
+            f"Аккаунты ({order['count']} шт., {html.escape(order['game'])}): <b>{names_preview}</b>\n"
+            "<i>.TXT файл с куками удалён из чата.</i>"
+        ),
+    )
+
+    await bot.send_message(
+        chat_id=ADMIN_CHAT_ID,
+        text=f"✅ Чек <b>{provider_name}</b> {html.escape(amount_label)} по заявке <b>#{order_id}</b> отправлен пользователю <code>{target_user_id}</code>!",
+    )
+    if state:
+        await state.clear()
+    return True
+
+
 @router.callback_query(F.data.startswith("admin_pay:"))
 async def cb_admin_pay_start(callback: CallbackQuery, state: FSMContext):
     _, provider, target_user_id_str, order_id_str = callback.data.split(":")
@@ -996,6 +1078,8 @@ async def cb_admin_pay_start(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("admin_pay_cancel:"))
 async def cb_admin_pay_cancel(callback: CallbackQuery, state: FSMContext):
+    order_id = int(callback.data.split(":", 1)[1])
+    clear_pending_inline_for_order(order_id)
     await state.clear()
     await callback.message.edit_text("❌ Выдача чека отменена.")
     await callback.answer()
@@ -1016,101 +1100,124 @@ async def process_admin_check(message: Message, state: FSMContext):
 
     provider_name = "Crypto Bot" if expected_provider == "CryptoBot" else "xRocket"
     cmd_prefix = "@send" if expected_provider == "CryptoBot" else "@xrocket"
+    mod_name = (
+        f"@{message.from_user.username}"
+        if message.from_user and message.from_user.username
+        else html.escape(message.from_user.full_name if message.from_user else "Модератор")
+    )
 
-    check_url: Optional[str] = None
-    amount_label = ""
-
+    # 1. Проверяем, есть ли уже готовая ссылка активации чека (?start= / ?startapp=)
     inline_url = extract_inline_check_url(message, expected_provider)
     if inline_url:
-        check_url = inline_url
         amount_label = extract_inline_check_amount(message)
         try:
             await message.delete()
         except Exception:
             pass
-    else:
-        if message.via_bot:
-            print(
-                "INLINE CHECK DEBUG:",
-                message.via_bot.username,
-                message.reply_markup,
-                message.entities,
-                message.caption_entities,
-            )
-
-        parsed = parse_moderator_check_command(message.text or "")
-        if not parsed:
-            await message.reply(
-                f"⚠️ Неверный формат! Введите любую сумму строго в формате:\n"
-                f"<code>{cmd_prefix} &lt;сумма&gt; &lt;валюта&gt;</code> (например: <code>{cmd_prefix} 15.5 usdt</code>)",
-                reply_markup=admin_cancel_pay_kb(order_id),
-            )
-            return
-
-        cmd_provider, amount_str, asset = parsed
-        if cmd_provider != expected_provider:
-            await message.reply(
-                f"⚠️ Вы выбрали выплату через <b>{provider_name}</b>. Используйте: <code>{cmd_prefix} &lt;сумма&gt; &lt;валюта&gt;</code>",
-                reply_markup=admin_cancel_pay_kb(order_id),
-            )
-            return
-
-        amount_label = f"{amount_str} {asset}"
-        if expected_provider == "CryptoBot":
-            check_url, err = await create_cryptobot_check(amount_str, asset, target_user_id)
-        else:
-            check_url, err = await create_xrocket_check(amount_str, asset)
-
-        if not check_url:
-            await message.reply(
-                f"❌ {html.escape(err)}",
-                reply_markup=admin_cancel_pay_kb(order_id),
-            )
-            return
-
-    amount_line = f"\n💰 <b>Сумма:</b> {html.escape(amount_label)}" if amount_label else ""
-    user_text = (
-        f"🎉 <b>Подсчёт завершён! Вам пришёл чек по заявке #{order_id}</b>\n\n"
-        f"💳 <b>Платёжная система:</b> {provider_name}{amount_line}\n\n"
-        "⚡ Вы получили оплату сразу после подсчёта модерацией, "
-        "не дожидаясь продажи вещей на StarPets.\n"
-        "Нажмите кнопку ниже, чтобы забрать деньги:"
-    )
-    claim_kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"💰 Забрать чек ({provider_name})", url=check_url)]
-        ]
-    )
-
-    try:
-        await bot.send_message(chat_id=target_user_id, text=user_text, reply_markup=claim_kb)
-    except Exception as exc:
-        await message.reply(
-            f"❌ Не удалось отправить чек пользователю <code>{target_user_id}</code>: <code>{html.escape(str(exc))}</code>"
+        await deliver_check_and_close(
+            order_id=order_id,
+            target_user_id=target_user_id,
+            provider=expected_provider,
+            check_url=inline_url,
+            amount_label=amount_label,
+            mod_name=mod_name,
+            state=state,
         )
         return
 
-    order["status"] = "paid"
-    mod_name = (
-        f"@{message.from_user.username}"
-        if message.from_user.username
-        else html.escape(message.from_user.full_name)
-    )
-    names_preview = html.escape(", ".join(order["usernames"]))
-    await close_admin_order_message(
+    # 2. Если сообщение отправлено через @send / @xrocket, но кнопка ещё грузится —
+    #    не трогаем сообщение и ждём его редактирования (edited_message)
+    if _is_expected_inline_bot(message, expected_provider):
+        pending_inline_checks[(message.chat.id, message.message_id)] = {
+            "order_id": order_id,
+            "target_user_id": target_user_id,
+            "provider": expected_provider,
+            "mod_name": mod_name,
+            "state": state,
+        }
+        return
+
+    if message.via_bot:
+        await message.reply(
+            f"⚠️ Вы выбрали выплату через <b>{provider_name}</b>, а чек отправлен через @{html.escape(message.via_bot.username or 'другого бота')}.",
+            reply_markup=admin_cancel_pay_kb(order_id),
+        )
+        return
+
+    # 3. Обычный текст в формате "@send 15.5 usdt" / "@xrocket 3 ton" (автосоздание через API)
+    parsed = parse_moderator_check_command(message.text or "")
+    if not parsed:
+        await message.reply(
+            f"⚠️ Неверный формат! Введите любую сумму строго в формате:\n"
+            f"<code>{cmd_prefix} &lt;сумма&gt; &lt;валюта&gt;</code> (например: <code>{cmd_prefix} 15.5 usdt</code>)",
+            reply_markup=admin_cancel_pay_kb(order_id),
+        )
+        return
+
+    cmd_provider, amount_str, asset = parsed
+    if cmd_provider != expected_provider:
+        await message.reply(
+            f"⚠️ Вы выбрали выплату через <b>{provider_name}</b>. Используйте: <code>{cmd_prefix} &lt;сумма&gt; &lt;валюта&gt;</code>",
+            reply_markup=admin_cancel_pay_kb(order_id),
+        )
+        return
+
+    amount_label = f"{amount_str} {asset}"
+    if expected_provider == "CryptoBot":
+        check_url, err = await create_cryptobot_check(amount_str, asset, target_user_id)
+    else:
+        check_url, err = await create_xrocket_check(amount_str, asset)
+
+    if not check_url:
+        await message.reply(
+            f"❌ {html.escape(err)}",
+            reply_markup=admin_cancel_pay_kb(order_id),
+        )
+        return
+
+    await deliver_check_and_close(
         order_id=order_id,
-        status_text=(
-            f"✅ <b>Заявка #{order_id} оплачена</b> ({provider_name} {amount_label}) модератором {mod_name}.\n"
-            f"Аккаунты ({order['count']} шт., {html.escape(order['game'])}): <b>{names_preview}</b>\n"
-            "<i>.TXT файл с куками удалён из чата.</i>"
-        ),
+        target_user_id=target_user_id,
+        provider=expected_provider,
+        check_url=check_url,
+        amount_label=amount_label,
+        mod_name=mod_name,
+        state=state,
     )
 
-    await bot.send_message(
-        chat_id=ADMIN_CHAT_ID,
-        text=f"✅ Чек <b>{provider_name}</b> {html.escape(amount_label)} по заявке <b>#{order_id}</b> отправлен пользователю <code>{target_user_id}</code>!",
+
+@router.edited_message()
+async def process_edited_inline_check(message: Message):
+    """
+    Ловит момент, когда @send / @xrocket дописывает в инлайн-сообщение настоящую кнопку с ?start=CQ...
+    """
+    key = (message.chat.id, message.message_id)
+    pending = pending_inline_checks.get(key)
+    if not pending:
+        return
+
+    expected_provider: str = pending["provider"]
+    check_url = extract_inline_check_url(message, expected_provider)
+    if not check_url:
+        return
+
+    pending_inline_checks.pop(key, None)
+    amount_label = extract_inline_check_amount(message)
+
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    await deliver_check_and_close(
+        order_id=pending["order_id"],
+        target_user_id=pending["target_user_id"],
+        provider=expected_provider,
+        check_url=check_url,
+        amount_label=amount_label,
+        mod_name=pending["mod_name"],
+        state=pending["state"],
     )
-    await state.clear()
 
 
 async def main():
