@@ -29,7 +29,7 @@ MIN_LOOT_USD = float(os.getenv("MIN_LOOT_USD", "10.0"))
 # Опционально: URL внешнего парсера инвентаря (POST {cookie, game, user_id} -> {usd, summary})
 STARPETS_CHECKER_API = os.getenv("STARPETS_CHECKER_API", "").strip()
 
-# Токены для автосоздания чеков по команде "@send 1 usdt" / "@xrocket 1 usdt"
+# Токены для автосоздания чеков по команде "@send <сумма> <валюта>" / "@xrocket <сумма> <валюта>"
 CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
 XROCKET_API_KEY = os.getenv("XROCKET_API_KEY", "").strip()
 
@@ -359,6 +359,7 @@ async def check_roblox_cookie(cookie: str, game: str) -> Tuple[bool, dict, str]:
                     pass
 
             profile = {
+                "cookie": cookie,
                 "user_id": user_id,
                 "username": username,
                 "robux": robux,
@@ -384,12 +385,13 @@ async def check_roblox_cookie(cookie: str, game: str) -> Tuple[bool, dict, str]:
 # ================= СОЗДАНИЕ / ПАРСИНГ ЧЕКОВ =================
 def parse_moderator_check_command(text: str) -> Optional[Tuple[str, str, str]]:
     """
-    Строгий формат: @send 1 usdt / @send 1.5 udst / @xrocket 2 ton
+    Принимает любую положительную сумму и валюту:
+    @send 15.5 usdt | @send 100 udst | @send 42 | @xrocket 3,25 ton
     """
     if not text:
         return None
     match = re.fullmatch(
-        r"@(send|cryptobot|xrocket)\s+(\d+(?:[.,]\d+)?)\s+([a-zA-Z]{2,10})",
+        r"@(send|cryptobot|xrocket)\s+(\d+(?:[.,]\d+)?)(?:\s+([a-zA-Z]{2,10}))?",
         text.strip(),
         flags=re.IGNORECASE,
     )
@@ -397,15 +399,18 @@ def parse_moderator_check_command(text: str) -> Optional[Tuple[str, str, str]]:
         return None
 
     cmd = match.group(1).lower()
-    amount_str = match.group(2).replace(",", ".")
-    raw_asset = match.group(3).upper()
+    raw_amount = match.group(2).replace(",", ".")
+    raw_asset = (match.group(3) or "USDT").upper()
 
     try:
-        if float(amount_str) <= 0:
+        amount_val = float(raw_amount)
+        if amount_val <= 0:
             return None
     except ValueError:
         return None
 
+    # Убираем лишние нули в конце (например, 10.50 -> 10.5, 5.0 -> 5)
+    amount_str = f"{amount_val:.8f}".rstrip("0").rstrip(".")
     asset = ASSET_ALIASES.get(raw_asset, raw_asset)
     provider = "xRocket" if cmd == "xrocket" else "CryptoBot"
     return provider, amount_str, asset
@@ -432,7 +437,7 @@ async def create_cryptobot_check(amount_str: str, asset: str, pin_user_id: int) 
         return (
             None,
             "Не задан CRYPTO_PAY_TOKEN в переменных окружения Bothost. "
-            "Добавьте токен из @CryptoBot (Crypto Pay → My Apps) или выберите всплывающий инлайн-чек после ввода @send.",
+            "Добавьте токен из @CryptoBot (Crypto Pay → My Apps) или выберите всплывающий инлайн-чек после ввода @send <сумма> <валюта>.",
         )
     url = "https://pay.crypt.bot/api/createCheck"
     headers = {"Crypto-Pay-API-Token": CRYPTO_PAY_TOKEN}
@@ -458,7 +463,7 @@ async def create_xrocket_check(amount_str: str, asset: str) -> Tuple[Optional[st
         return (
             None,
             "Не задан XROCKET_API_KEY в переменных окружения Bothost. "
-            "Добавьте ключ из @xrocket (Rocket Pay) или выберите всплывающий инлайн-чек после ввода @xrocket.",
+            "Добавьте ключ из @xrocket (Rocket Pay) или выберите всплывающий инлайн-чек после ввода @xrocket <сумма> <валюта>.",
         )
     currency = "TONCOIN" if asset == "TON" else asset
     url = "https://pay.xrocket.tg/multi-cheque"
@@ -711,99 +716,108 @@ async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
         f"⏳ <b>Проверяю валидность куков ({len(cookies)} шт.)</b> для <b>{html.escape(game)}</b>..."
     )
 
+    # Проверяем все куки из пачки параллельно
+    results = await asyncio.gather(*(check_roblox_cookie(c, game) for c in cookies))
+
+    valid_profiles: List[dict] = []
+    rejected_lines: List[str] = []
+
+    for idx, (passed, profile, reject_reason) in enumerate(results, start=1):
+        if passed:
+            valid_profiles.append(profile)
+        else:
+            nick = profile.get("username") or f"Кук #{idx}"
+            rejected_lines.append(f"• <b>{html.escape(str(nick))}</b>: {html.escape(reject_reason)}")
+
+    await state.clear()
+
+    if not valid_profiles:
+        await callback.message.edit_text(
+            f"❌ <b>Ни один кук не прошёл проверку ({html.escape(game)}).</b>\n\n"
+            + "\n".join(rejected_lines),
+            reply_markup=main_menu_kb(),
+        )
+        return
+
+    order_counter += 1
+    order_id = order_counter
+
     user = callback.from_user
     tg_username = f"@{user.username}" if user.username else "без username"
     owner_label = "Свой аккаунт" if owner_type == "own" else "Чужой аккаунт (⚠️ БУДЕТ ТЕРМНУТ)"
 
-    accepted_lines: List[str] = []
-    rejected_lines: List[str] = []
+    # Формируем .TXT файл ТОЛЬКО с валидными куками (по одному на строку, без лишнего текста)
+    only_cookies_txt = "\n".join(p["cookie"] for p in valid_profiles)
+    cookie_file = BufferedInputFile(
+        only_cookies_txt.encode("utf-8"),
+        filename=f"order_{order_id}_{len(valid_profiles)}_cookies.txt",
+    )
 
-    for idx, cookie in enumerate(cookies, start=1):
-        passed, profile, reject_reason = await check_roblox_cookie(cookie, game)
-
-        if not passed:
-            nick = profile.get("username") or f"Кук #{idx}"
-            rejected_lines.append(f"• <b>{html.escape(str(nick))}</b>: {html.escape(reject_reason)}")
-            continue
-
-        order_counter += 1
-        order_id = order_counter
-
-        rbx_name = html.escape(str(profile["username"]))
-        rbx_id = html.escape(str(profile["user_id"]))
-        rbx_robux = profile["robux"]
-        yearly_spend = profile["yearly_spend"]
-        game_donate = profile["game_donate"]
-        game_badges = profile["game_badges"]
-
-        ext_line = ""
-        if profile.get("ext_usd") is not None:
-            ext_line = (
-                f"• Оценка StarPets API: <b>${profile['ext_usd']:.2f}</b> "
-                f"({html.escape(profile.get('ext_summary') or '')})\n"
-            )
-
-        admin_text = (
-            f"🔥 <b>НОВАЯ ЗАЯВКА НА СКУП #{order_id}</b>\n\n"
-            f"👤 <b>Продавец:</b> {html.escape(user.full_name)} ({tg_username})\n"
-            f"🆔 <b>TG ID:</b> <code>{user.id}</code>\n"
-            f"🎮 <b>Игра:</b> {html.escape(game)} (-25% от StarPets)\n"
-            f"📌 <b>Тип аккаунта:</b> {owner_label}\n"
-            f"💰 <b>Заявлено продавцом:</b> лут &gt; ${MIN_LOOT_USD:.0f}\n\n"
-            f"🤖 <b>Roblox профиль:</b>\n"
-            f"• Ник: <b>{rbx_name}</b> (ID: <code>{rbx_id}</code>)\n"
-            f"• Баланс Robux: <b>{rbx_robux}</b> | Траты за год: <b>{yearly_spend} R$</b>\n"
-            f"• В {html.escape(game)}: донат <b>{game_donate} R$</b> | бейджи: <b>{game_badges}</b>\n"
-            f"{ext_line}\n"
-            f"🍪 <b>Кук:</b>\n"
-            f"<code>{html.escape(cookie)}</code>"
+    accounts_lines: List[str] = []
+    accepted_names: List[str] = []
+    for i, p in enumerate(valid_profiles, start=1):
+        rbx_name = html.escape(str(p["username"]))
+        rbx_id = html.escape(str(p["user_id"]))
+        accepted_names.append(f"• <b>{rbx_name}</b>")
+        ext_part = f" | StarPets: <b>${p['ext_usd']:.2f}</b>" if p.get("ext_usd") is not None else ""
+        accounts_lines.append(
+            f"{i}. <b>{rbx_name}</b> (<code>{rbx_id}</code>) — "
+            f"R$: <b>{p['robux']}</b> | Год: <b>{p['yearly_spend']} R$</b> | "
+            f"{html.escape(game)}: <b>{p['game_donate']} R$</b>, бдг: <b>{p['game_badges']}</b>{ext_part}"
         )
 
-        cookie_file = BufferedInputFile(
-            cookie.encode("utf-8"),
-            filename=f"order_{order_id}_{profile['username']}.txt",
+    admin_text = (
+        f"🔥 <b>НОВАЯ ЗАЯВКА НА СКУП #{order_id}</b>\n\n"
+        f"👤 <b>Продавец:</b> {html.escape(user.full_name)} ({tg_username})\n"
+        f"🆔 <b>TG ID:</b> <code>{user.id}</code>\n"
+        f"🎮 <b>Игра:</b> {html.escape(game)} (-25% от StarPets)\n"
+        f"📌 <b>Тип аккаунта:</b> {owner_label}\n"
+        f"💰 <b>Заявлено продавцом:</b> лут &gt; ${MIN_LOOT_USD:.0f}\n\n"
+        f"🤖 <b>Валидные аккаунты ({len(valid_profiles)} шт.):</b>\n"
+        + "\n".join(accounts_lines)
+        + "\n\n📄 <b>Куки находятся только в .TXT файле выше.</b>"
+    )
+
+    try:
+        doc_msg = await bot.send_document(
+            chat_id=ADMIN_CHAT_ID,
+            document=cookie_file,
+            caption=f"📄 Заявка #{order_id} — только валидные куки ({len(valid_profiles)} шт.)",
         )
-
-        try:
-            card_msg = await bot.send_message(
-                chat_id=ADMIN_CHAT_ID,
-                text=admin_text,
-                reply_markup=admin_order_kb(user.id, order_id),
-            )
-            doc_msg = await bot.send_document(
-                chat_id=ADMIN_CHAT_ID,
-                document=cookie_file,
-                caption=f"📄 Кук по заявке #{order_id} ({rbx_name})",
-            )
-            active_orders[order_id] = {
-                "status": "open",
-                "user_id": user.id,
-                "username": profile["username"],
-                "game": game,
-                "chat_id": ADMIN_CHAT_ID,
-                "card_msg_id": card_msg.message_id,
-                "doc_msg_id": doc_msg.message_id,
-            }
-            accepted_lines.append(f"• <b>{rbx_name}</b> — заявка <b>#{order_id}</b>")
-        except Exception as exc:
-            rejected_lines.append(
-                f"• <b>{rbx_name}</b>: ошибка отправки модерации ({html.escape(str(exc))})"
-            )
-
-    await state.clear()
+        card_msg = await bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            text=admin_text,
+            reply_markup=admin_order_kb(user.id, order_id),
+        )
+        active_orders[order_id] = {
+            "status": "open",
+            "user_id": user.id,
+            "count": len(valid_profiles),
+            "usernames": [p["username"] for p in valid_profiles],
+            "game": game,
+            "chat_id": ADMIN_CHAT_ID,
+            "card_msg_id": card_msg.message_id,
+            "doc_msg_id": doc_msg.message_id,
+        }
+    except Exception as exc:
+        await callback.message.edit_text(
+            f"❌ Ошибка отправки заявки модерации: <code>{html.escape(str(exc))}</code>",
+            reply_markup=main_menu_kb(),
+        )
+        return
 
     summary_parts = [
-        f"📊 <b>Результаты проверки ({html.escape(game)}):</b>",
-        f"✅ Передано модерации: <b>{len(accepted_lines)}</b>",
-        f"❌ Невалидных / отклонено: <b>{len(rejected_lines)}</b>",
-    ]
-    if accepted_lines:
-        summary_parts.append("\n<b>Ваши заявки:</b>\n" + "\n".join(accepted_lines))
-        summary_parts.append(
-            f"\n⚡ Если лута на аккаунте больше <b>${MIN_LOOT_USD:.0f}</b> по StarPets, модератор "
+        f"✅ <b>Заявка #{order_id} передана модерации!</b>",
+        f"🎮 Игра: <b>{html.escape(game)}</b>",
+        f"🍪 Валидных куков в заявке: <b>{len(valid_profiles)}</b>",
+        f"❌ Невалидных пропущено: <b>{len(rejected_lines)}</b>",
+        "\n<b>Аккаунты в работе:</b>\n" + "\n".join(accepted_names),
+        (
+            f"\n⚡ Если лута больше <b>${MIN_LOOT_USD:.0f}</b> по StarPets, модератор "
             "посчитает сумму по <b>-25%</b> и сразу отправит вам чек <b>Crypto Bot</b> или <b>xRocket</b> — "
             "ждать продажи на сайте StarPets <b>не нужно</b>!"
-        )
+        ),
+    ]
     if rejected_lines:
         summary_parts.append("\n<b>Не прошли проверку:</b>\n" + "\n".join(rejected_lines))
 
@@ -820,11 +834,13 @@ async def close_admin_order_message(order_id: int, status_text: str):
     card_msg_id = order["card_msg_id"]
     doc_msg_id = order["doc_msg_id"]
 
+    # Полностью удаляем .TXT файл с куками из чата
     try:
         await bot.delete_message(chat_id=chat_id, message_id=doc_msg_id)
     except Exception:
         pass
 
+    # Убираем кнопки и обновляем статус карточки
     try:
         await bot.edit_message_text(
             chat_id=chat_id,
@@ -858,13 +874,14 @@ async def cb_admin_reject(callback: CallbackQuery):
         if callback.from_user.username
         else html.escape(callback.from_user.full_name)
     )
+    names_preview = html.escape(", ".join(order["usernames"]))
 
     await close_admin_order_message(
         order_id=order_id,
         status_text=(
             f"🚫 <b>Заявка #{order_id} отклонена</b> модератором {mod_name}.\n"
-            f"Аккаунт: <b>{html.escape(order['username'])}</b> ({html.escape(order['game'])})\n"
-            "<i>Кук и файл удалены из чата.</i>"
+            f"Аккаунты ({order['count']} шт., {html.escape(order['game'])}): <b>{names_preview}</b>\n"
+            "<i>.TXT файл с куками удалён из чата.</i>"
         ),
     )
 
@@ -872,17 +889,17 @@ async def cb_admin_reject(callback: CallbackQuery):
         await bot.send_message(
             chat_id=target_user_id,
             text=(
-                f"❌ Ваша заявка <b>#{order_id}</b> ({html.escape(order['username'])}) "
-                f"была отклонена модерацией (на аккаунте меньше ${MIN_LOOT_USD:.0f} лута по StarPets или пустой инвентарь)."
+                f"❌ Ваша заявка <b>#{order_id}</b> ({names_preview}) "
+                f"была отклонена модерацией (меньше ${MIN_LOOT_USD:.0f} лута по StarPets или пустой инвентарь)."
             ),
         )
     except Exception:
         pass
 
-    await callback.answer("Заявка отклонена, кук удалён")
+    await callback.answer("Заявка отклонена, .TXT с куками удалён")
 
 
-# ================= ВЫПЛАТА ЧЕКА МОДЕРАТОРОМ (@send 1 usdt / @xrocket 1 usdt) =================
+# ================= ВЫПЛАТА ЧЕКА МОДЕРАТОРОМ (НА ЛЮБУЮ СУММУ) =================
 @router.callback_query(F.data.startswith("admin_pay:"))
 async def cb_admin_pay_start(callback: CallbackQuery, state: FSMContext):
     _, provider, target_user_id_str, order_id_str = callback.data.split(":")
@@ -905,14 +922,15 @@ async def cb_admin_pay_start(callback: CallbackQuery, state: FSMContext):
         order_id=order_id,
     )
 
-    example = "@send 1 usdt" if provider == "CryptoBot" else "@xrocket 1 usdt"
+    cmd_prefix = "@send" if provider == "CryptoBot" else "@xrocket"
     provider_name = "Crypto Bot" if provider == "CryptoBot" else "xRocket"
 
     await callback.message.reply(
         f"💸 <b>Выплата по заявке #{order_id} через {provider_name}</b>\n"
         f"Получатель: <code>{target_user_id}</code>\n\n"
-        f"Отправьте чек <b>строго в формате</b>: <code>{example}</code>\n"
-        "<i>(отправьте текстом для автосоздания через API или выберите всплывающий инлайн-чек Telegram)</i>.",
+        f"Отправьте чек на <b>любую сумму</b> в формате: <code>{cmd_prefix} &lt;сумма&gt; &lt;валюта&gt;</code>\n"
+        f"Примеры: <code>{cmd_prefix} 12.5 usdt</code> · <code>{cmd_prefix} 45 usdt</code> · <code>{cmd_prefix} 3.2 ton</code>\n"
+        "<i>(можно отправить текстом для автосоздания через API или выбрать всплывающий инлайн-чек Telegram)</i>.",
         reply_markup=admin_cancel_pay_kb(order_id),
     )
     await callback.answer()
@@ -939,7 +957,7 @@ async def process_admin_check(message: Message, state: FSMContext):
         return
 
     provider_name = "Crypto Bot" if expected_provider == "CryptoBot" else "xRocket"
-    expected_cmd = "@send 1 usdt" if expected_provider == "CryptoBot" else "@xrocket 1 usdt"
+    cmd_prefix = "@send" if expected_provider == "CryptoBot" else "@xrocket"
 
     check_url: Optional[str] = None
     amount_label = ""
@@ -955,8 +973,8 @@ async def process_admin_check(message: Message, state: FSMContext):
         parsed = parse_moderator_check_command(message.text or "")
         if not parsed:
             await message.reply(
-                f"⚠️ Неверный формат! Отправьте чек строго так: <code>{expected_cmd}</code>\n"
-                "Другой текст и обычные ссылки не принимаются.",
+                f"⚠️ Неверный формат! Введите любую сумму строго в формате:\n"
+                f"<code>{cmd_prefix} &lt;сумма&gt; &lt;валюта&gt;</code> (например: <code>{cmd_prefix} 15.5 usdt</code>)",
                 reply_markup=admin_cancel_pay_kb(order_id),
             )
             return
@@ -964,7 +982,7 @@ async def process_admin_check(message: Message, state: FSMContext):
         cmd_provider, amount_str, asset = parsed
         if cmd_provider != expected_provider:
             await message.reply(
-                f"⚠️ Вы выбрали выплату через <b>{provider_name}</b>. Используйте формат: <code>{expected_cmd}</code>",
+                f"⚠️ Вы выбрали выплату через <b>{provider_name}</b>. Используйте: <code>{cmd_prefix} &lt;сумма&gt; &lt;валюта&gt;</code>",
                 reply_markup=admin_cancel_pay_kb(order_id),
             )
             return
@@ -1010,12 +1028,13 @@ async def process_admin_check(message: Message, state: FSMContext):
         if message.from_user.username
         else html.escape(message.from_user.full_name)
     )
+    names_preview = html.escape(", ".join(order["usernames"]))
     await close_admin_order_message(
         order_id=order_id,
         status_text=(
             f"✅ <b>Заявка #{order_id} оплачена</b> ({provider_name} {amount_label}) модератором {mod_name}.\n"
-            f"Аккаунт: <b>{html.escape(order['username'])}</b> ({html.escape(order['game'])})\n"
-            "<i>Кук и файл удалены из чата.</i>"
+            f"Аккаунты ({order['count']} шт., {html.escape(order['game'])}): <b>{names_preview}</b>\n"
+            "<i>.TXT файл с куками удалён из чата.</i>"
         ),
     )
 
