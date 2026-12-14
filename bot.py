@@ -54,6 +54,9 @@ ASSET_ALIASES = {
     "BNB": "BNB",
     "USDC": "USDC",
 }
+
+CRYPTOBOT_BOTS = {"send", "cryptobot", "cryptotestnetbot"}
+XROCKET_BOTS = {"xrocket", "tonrocketbot", "xrocketbot"}
 # =============================================
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -409,27 +412,85 @@ def parse_moderator_check_command(text: str) -> Optional[Tuple[str, str, str]]:
     except ValueError:
         return None
 
-    # Убираем лишние нули в конце (например, 10.50 -> 10.5, 5.0 -> 5)
     amount_str = f"{amount_val:.8f}".rstrip("0").rstrip(".")
     asset = ASSET_ALIASES.get(raw_asset, raw_asset)
     provider = "xRocket" if cmd == "xrocket" else "CryptoBot"
     return provider, amount_str, asset
 
 
+def _is_provider_check_url(url: str, expected_provider: str) -> bool:
+    low = url.lower()
+    if expected_provider == "CryptoBot":
+        return any(
+            m in low
+            for m in (
+                "t.me/send",
+                "t.me/cryptobot",
+                "t.me/cryptotestnetbot",
+                "domain=send",
+                "domain=cryptobot",
+                "send.tg",
+            )
+        )
+    if expected_provider == "xRocket":
+        return any(
+            m in low
+            for m in (
+                "t.me/xrocket",
+                "t.me/tonrocketbot",
+                "t.me/xrocketbot",
+                "domain=xrocket",
+                "xrocket.tg",
+            )
+        )
+    return False
+
+
 def extract_inline_check_url(message: Message, expected_provider: str) -> Optional[str]:
-    if not message.reply_markup or not message.reply_markup.inline_keyboard:
-        return None
-    for row in message.reply_markup.inline_keyboard:
-        for btn in row:
-            url = (btn.url or "").strip()
-            if not url:
-                continue
-            low = url.lower()
-            if expected_provider == "CryptoBot" and ("t.me/send?" in low or "t.me/cryptobot?" in low):
-                return url
-            if expected_provider == "xRocket" and ("t.me/xrocket?" in low or "t.me/tonrocketbot?" in low):
-                return url
+    via_username = (message.via_bot.username or "").lower() if message.via_bot else ""
+    via_matches = (
+        (expected_provider == "CryptoBot" and via_username in CRYPTOBOT_BOTS)
+        or (expected_provider == "xRocket" and via_username in XROCKET_BOTS)
+    )
+
+    # 1. Ищем ссылку на кнопке инлайн-чека
+    if message.reply_markup and message.reply_markup.inline_keyboard:
+        for row in message.reply_markup.inline_keyboard:
+            for btn in row:
+                btn_url = (btn.url or (btn.web_app.url if btn.web_app else "") or "").strip()
+                if not btn_url:
+                    continue
+                if _is_provider_check_url(btn_url, expected_provider) or via_matches:
+                    return btn_url
+
+    # 2. Резерв: ищем ссылку на чек в гиперссылках текста/подписи (слово «Чек»)
+    text_sources = [
+        (message.text or "", message.entities or []),
+        (message.caption or "", message.caption_entities or []),
+    ]
+    for src_text, entities in text_sources:
+        for ent in entities:
+            cand_url = ""
+            if ent.type == "text_link" and ent.url:
+                cand_url = ent.url.strip()
+            elif ent.type == "url":
+                cand_url = src_text[ent.offset : ent.offset + ent.length].strip()
+            if cand_url and _is_provider_check_url(cand_url, expected_provider):
+                return cand_url
+
     return None
+
+
+def extract_inline_check_amount(message: Message) -> str:
+    raw = (message.text or message.caption or "").strip()
+    match = re.search(
+        r"(\d+(?:[.,]\d+)?)\s*(USDT|TON|BTC|ETH|LTC|TRX|BNB|USDC)",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return f"{match.group(1).replace(',', '.')} {match.group(2).upper()}"
+    return ""
 
 
 async def create_cryptobot_check(amount_str: str, asset: str, pin_user_id: int) -> Tuple[Optional[str], str]:
@@ -716,7 +777,6 @@ async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
         f"⏳ <b>Проверяю валидность куков ({len(cookies)} шт.)</b> для <b>{html.escape(game)}</b>..."
     )
 
-    # Проверяем все куки из пачки параллельно
     results = await asyncio.gather(*(check_roblox_cookie(c, game) for c in cookies))
 
     valid_profiles: List[dict] = []
@@ -834,13 +894,11 @@ async def close_admin_order_message(order_id: int, status_text: str):
     card_msg_id = order["card_msg_id"]
     doc_msg_id = order["doc_msg_id"]
 
-    # Полностью удаляем .TXT файл с куками из чата
     try:
         await bot.delete_message(chat_id=chat_id, message_id=doc_msg_id)
     except Exception:
         pass
 
-    # Убираем кнопки и обновляем статус карточки
     try:
         await bot.edit_message_text(
             chat_id=chat_id,
@@ -965,11 +1023,21 @@ async def process_admin_check(message: Message, state: FSMContext):
     inline_url = extract_inline_check_url(message, expected_provider)
     if inline_url:
         check_url = inline_url
+        amount_label = extract_inline_check_amount(message)
         try:
             await message.delete()
         except Exception:
             pass
     else:
+        if message.via_bot:
+            print(
+                "INLINE CHECK DEBUG:",
+                message.via_bot.username,
+                message.reply_markup,
+                message.entities,
+                message.caption_entities,
+            )
+
         parsed = parse_moderator_check_command(message.text or "")
         if not parsed:
             await message.reply(
