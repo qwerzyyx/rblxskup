@@ -4,6 +4,7 @@ import io
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -34,6 +35,7 @@ DB_PATH = os.getenv("DB_PATH", "bot_data.db")
 
 MAX_COOKIES_PER_BATCH = int(os.getenv("MAX_COOKIES_PER_BATCH", "10"))
 MIN_LOOT_USD = float(os.getenv("MIN_LOOT_USD", "10.0"))
+SUBMIT_COOLDOWN_SECONDS = int(os.getenv("SUBMIT_COOLDOWN_SECONDS", "180"))  # 3 минуты
 STARPETS_CHECKER_API = os.getenv("STARPETS_CHECKER_API", "").strip()
 
 CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
@@ -91,6 +93,7 @@ dp.include_router(router)
 active_orders: Dict[int, dict] = {}
 universe_cache: Dict[int, Optional[int]] = {}
 pending_inline_checks: Dict[Tuple[int, int], dict] = {}
+user_last_submit: Dict[int, float] = {}
 
 
 class SellStates(StatesGroup):
@@ -102,6 +105,24 @@ class SellStates(StatesGroup):
 
 class AdminPayStates(StatesGroup):
     waiting_check = State()
+
+
+# ================= КУЛДАУН =================
+def get_cooldown_remaining(user_id: int) -> int:
+    last_ts = user_last_submit.get(user_id)
+    if last_ts is None:
+        return 0
+    remaining = SUBMIT_COOLDOWN_SECONDS - (time.monotonic() - last_ts)
+    return int(remaining) + 1 if remaining > 0 else 0
+
+
+def format_cooldown(seconds: int) -> str:
+    mins, secs = divmod(max(0, seconds), 60)
+    if mins > 0 and secs > 0:
+        return f"{mins} мин. {secs} сек."
+    if mins > 0:
+        return f"{mins} мин."
+    return f"{secs} сек."
 
 
 # ================= БАЗА ДАННЫХ (SQLITE) =================
@@ -508,7 +529,7 @@ def build_welcome_text() -> str:
         "📉 <b>Курс скупки:</b> базово <code>-25%</code> от цены на сайте <b>StarPets</b> "
         "<i>(итоговый курс может варьироваться в зависимости от ликвидности петов/предметов и их value)</i>.\n"
         f"💰 <b>Минимальная сумма лута:</b> на каждом аккаунте должно быть лута <b>больше чем на ${MIN_LOOT_USD:.0f}</b> по StarPets (пустые и дешёвые куки отклоняются).\n"
-        f"📄 <b>Лимит загрузки:</b> можно отправить один кук текстом или <b>.TXT файл</b> — максимум <b>{MAX_COOKIES_PER_BATCH} куков</b> в одном файле.\n\n"
+        f"📄 <b>Лимит загрузки:</b> можно отправить один кук текстом или <b>.TXT файл</b> — максимум <b>{MAX_COOKIES_PER_BATCH} куков</b> в одном файле (1 заявка раз в 3 мин.).\n\n"
         "⚡ <b>Моментальная выплата:</b> после передачи куки вы получаете свои деньги "
         "<b>сразу после подсчёта модерацией</b> — ждать продажи на сайте StarPets <b>не нужно</b>!\n"
         "💳 Выплаты приходят чеком <b>Crypto Bot</b> или <b>xRocket</b> прямо сюда."
@@ -1011,7 +1032,7 @@ async def cb_info(callback: CallbackQuery):
     ensure_user(callback.from_user)
     text = (
         f"{tg_emoji('question', '📌')} <b>Условия и порядок скупки:</b>\n\n"
-        f"1️⃣ Отправляете кук текстом или <b>.TXT файл</b> (максимум <b>{MAX_COOKIES_PER_BATCH} куков</b> в одном файле).\n"
+        f"1️⃣ Отправляете кук текстом или <b>.TXT файл</b> (максимум <b>{MAX_COOKIES_PER_BATCH} куков</b> в одном файле, не чаще 1 заявки раз в 3 минуты).\n"
         f"2️⃣ <b>Важно:</b> на каждом отправленном аккаунте должно быть лута <b>больше чем на ${MIN_LOOT_USD:.0f}</b> по ценам StarPets. Аккаунты с лутом меньше ${MIN_LOOT_USD:.0f} не скупаются и отклоняются.\n"
         "3️⃣ Выбираете игру (<b>Adopt Me</b> или <b>MM2</b>) и тип аккаунта.\n"
         "4️⃣ Модерация проверяет инвентарь, считает сумму по <b>StarPets -25%</b> "
@@ -1034,6 +1055,14 @@ async def cb_cancel(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "start_sell")
 async def cb_start_sell(callback: CallbackQuery, state: FSMContext):
     ensure_user(callback.from_user)
+    remaining = get_cooldown_remaining(callback.from_user.id)
+    if remaining > 0:
+        await callback.answer(
+            f"⏳ Сдавать заявки можно раз в 3 минуты. Подождите ещё {format_cooldown(remaining)}.",
+            show_alert=True,
+        )
+        return
+
     await state.set_state(SellStates.waiting_cookie)
     await callback.message.edit_text(
         f"{tg_emoji('cookie', '🍪')} <b>Отправьте кук текстом или прикрепите .TXT файл (максимум {MAX_COOKIES_PER_BATCH} куков в одном файле).</b>\n\n"
@@ -1051,6 +1080,17 @@ async def cb_start_sell(callback: CallbackQuery, state: FSMContext):
 
 async def receive_cookies_batch(message: Message, state: FSMContext, cookies: List[str]):
     ensure_user(message.from_user)
+    remaining = get_cooldown_remaining(message.from_user.id)
+    if remaining > 0:
+        await state.clear()
+        await message.answer(
+            f"⏳ <b>Слишком часто!</b>\n\n"
+            f"Отправлять заявки можно <b>1 раз в 3 минуты</b>.\n"
+            f"Попробуйте снова через <b>{format_cooldown(remaining)}</b>.",
+            reply_markup=main_menu_kb(),
+        )
+        return
+
     if not cookies:
         await message.answer(
             "⚠️ Не найдено ни одного кука в формате:\n"
@@ -1207,6 +1247,14 @@ async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext):
 
 async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
     ensure_user(callback.from_user)
+    remaining = get_cooldown_remaining(callback.from_user.id)
+    if remaining > 0:
+        await callback.answer(
+            f"⏳ Подождите {format_cooldown(remaining)} перед отправкой новой заявки.",
+            show_alert=True,
+        )
+        return
+
     data = await state.get_data()
     cookies: List[str] = data.get("cookies") or []
     game: str = data.get("game", "Adopt Me")
@@ -1220,6 +1268,9 @@ async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
         await state.clear()
         await callback.answer()
         return
+
+    # Запускаем кулдаун сразу при старте проверки, чтобы защитить API Roblox от флуда
+    user_last_submit[callback.from_user.id] = time.monotonic()
 
     await callback.answer("Проверяю куки...")
     await callback.message.edit_text(
