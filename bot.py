@@ -3,6 +3,8 @@ import html
 import io
 import os
 import re
+import sqlite3
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
@@ -10,7 +12,7 @@ import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -19,23 +21,42 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    User,
 )
 
 # ================= НАСТРОЙКИ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_СЮДА_ТОКЕН_БОТА")
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "123456789"))
+DB_PATH = os.getenv("DB_PATH", "bot_data.db")
 
 MAX_COOKIES_PER_BATCH = int(os.getenv("MAX_COOKIES_PER_BATCH", "10"))
 MIN_LOOT_USD = float(os.getenv("MIN_LOOT_USD", "10.0"))
-# Опционально: URL внешнего парсера инвентаря (POST {cookie, game, user_id} -> {usd, summary})
 STARPETS_CHECKER_API = os.getenv("STARPETS_CHECKER_API", "").strip()
 
-# Токены для автосоздания чеков по команде "@send <сумма> <валюта>" / "@xrocket <сумма> <валюта>"
 CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
 XROCKET_API_KEY = os.getenv("XROCKET_API_KEY", "").strip()
 
 COOKIE_PREFIX = "_|WARNING:-DO-NOT-SHARE-THIS.--"
 MAX_TXT_SIZE_BYTES = 5 * 1024 * 1024  # 5 МБ
+MSK_TZ = timezone(timedelta(hours=3))
+
+# Вставь сюда ID анимированных эмодзи (узнать ID можно командой /emoji прямо в боте).
+# Пока значение пустое "", кнопка автоматически показывает обычный запасной эмодзи без ошибок.
+BUTTON_EMOJI_IDS: Dict[str, str] = {
+    "cookie": "",       # 🍪 Сдать куки
+    "question": "",     # ❓ Условия и лимиты
+    "profile": "",      # 👤 Профиль
+    "cross": "",        # ❌ Отмена / Отклонить
+    "paw": "",          # 🐾 Adopt Me
+    "knife": "",        # 🔪 MM2
+    "own_acc": "",      # 🛡️ Свой аккаунт
+    "foreign_acc": "",  # ⚠️ Чужой аккаунт
+    "confirm": "",      # ✅ Подтверждаю: лута от $10+
+    "back": "",         # ◀️ Назад / Главное меню
+    "cryptobot": "",    # 💎 Чек Crypto Bot
+    "xrocket": "",      # 🚀 Чек xRocket
+    "money": "",        # 💰 Забрать чек
+}
 
 GAME_PLACES = {
     "Adopt Me": {"place_id": 920587237, "aliases": ["adopt me"]},
@@ -65,10 +86,8 @@ dp = Dispatcher()
 router = Router()
 dp.include_router(router)
 
-order_counter = 0
 active_orders: Dict[int, dict] = {}
 universe_cache: Dict[int, Optional[int]] = {}
-# Ожидающие редактирования инлайн-чеки от @send / @xrocket: (chat_id, message_id) -> данные выплаты
 pending_inline_checks: Dict[Tuple[int, int], dict] = {}
 
 
@@ -83,19 +102,251 @@ class AdminPayStates(StatesGroup):
     waiting_check = State()
 
 
+# ================= БАЗА ДАННЫХ (SQLITE) =================
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT DEFAULT '',
+                full_name TEXT DEFAULT '',
+                joined_at TEXT NOT NULL,
+                accounts_submitted INTEGER NOT NULL DEFAULT 0,
+                earned_usd REAL NOT NULL DEFAULT 0.0,
+                paid_orders INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('order_counter', 0)")
+        conn.commit()
+
+
+def ensure_user(user: User):
+    now_iso = datetime.now(MSK_TZ).isoformat()
+    uname = user.username or ""
+    fname = user.full_name or ""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO users (user_id, username, full_name, joined_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (user.id, uname, fname, now_iso),
+        )
+        conn.execute(
+            "UPDATE users SET username = ?, full_name = ? WHERE user_id = ?",
+            (uname, fname, user.id),
+        )
+        conn.commit()
+
+
+def next_order_id() -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'order_counter'")
+        row = conn.execute("SELECT value FROM meta WHERE key = 'order_counter'").fetchone()
+        conn.commit()
+        return int(row[0]) if row else 1
+
+
+def add_submitted_accounts(user_id: int, count: int):
+    if count <= 0:
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE users SET accounts_submitted = accounts_submitted + ? WHERE user_id = ?",
+            (count, user_id),
+        )
+        conn.commit()
+
+
+def add_user_payout(user_id: int, usd_amount: float):
+    safe_usd = max(0.0, round(float(usd_amount), 2))
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            UPDATE users
+            SET earned_usd = ROUND(earned_usd + ?, 2),
+                paid_orders = paid_orders + 1
+            WHERE user_id = ?
+            """,
+            (safe_usd, user_id),
+        )
+        conn.commit()
+
+
+def get_user_profile(user_id: int) -> dict:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            """
+            SELECT joined_at, accounts_submitted, earned_usd, paid_orders
+            FROM users WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return {
+            "joined_at": datetime.now(MSK_TZ).isoformat(),
+            "accounts_submitted": 0,
+            "earned_usd": 0.0,
+            "paid_orders": 0,
+        }
+    return {
+        "joined_at": row[0],
+        "accounts_submitted": int(row[1]),
+        "earned_usd": float(row[2]),
+        "paid_orders": int(row[3]),
+    }
+
+
+def format_joined_date(joined_iso: str) -> Tuple[str, int]:
+    try:
+        dt = datetime.fromisoformat(joined_iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=MSK_TZ)
+    except Exception:
+        dt = datetime.now(MSK_TZ)
+    days = max(0, (datetime.now(MSK_TZ) - dt).days)
+    return dt.strftime("%d.%m.%Y"), days
+
+
+# ================= ПОМОЩНИК ДЛЯ КНОПОК И ЭМОДЗИ =================
+def make_btn(
+    text: str,
+    fallback_emoji: str,
+    emoji_key: str,
+    style: Optional[str] = None,
+    callback_data: Optional[str] = None,
+    url: Optional[str] = None,
+) -> InlineKeyboardButton:
+    custom_id = BUTTON_EMOJI_IDS.get(emoji_key, "").strip()
+    kwargs: dict = {}
+    if custom_id:
+        kwargs["icon_custom_emoji_id"] = custom_id
+        label = text
+    else:
+        label = f"{fallback_emoji} {text}" if fallback_emoji else text
+
+    if style in ("primary", "success", "danger"):
+        kwargs["style"] = style
+    if callback_data is not None:
+        kwargs["callback_data"] = callback_data
+    if url is not None:
+        kwargs["url"] = url
+
+    return InlineKeyboardButton(text=label, **kwargs)
+
+
+def tg_emoji(emoji_key: str, fallback: str) -> str:
+    custom_id = BUTTON_EMOJI_IDS.get(emoji_key, "").strip()
+    if custom_id:
+        return f'<tg-emoji emoji-id="{custom_id}">{fallback}</tg-emoji>'
+    return fallback
+
+
 # ================= КЛАВИАТУРЫ =================
 def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💸 Сдать куки (-25% от StarPets)", callback_data="start_sell")],
-            [InlineKeyboardButton(text="ℹ️ Условия и лимиты", callback_data="info")],
+            [
+                make_btn(
+                    "Сдать куки (-25% от StarPets)",
+                    "🍪",
+                    "cookie",
+                    style="primary",
+                    callback_data="start_sell",
+                )
+            ],
+            [
+                make_btn(
+                    "Профиль",
+                    "👤",
+                    "profile",
+                    style=None,
+                    callback_data="profile",
+                ),
+                make_btn(
+                    "Условия и лимиты",
+                    "❓",
+                    "question",
+                    style="success",
+                    callback_data="info",
+                ),
+            ],
+        ]
+    )
+
+
+def profile_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                make_btn(
+                    "Сдать куки",
+                    "🍪",
+                    "cookie",
+                    style="primary",
+                    callback_data="start_sell",
+                )
+            ],
+            [
+                make_btn(
+                    "В главное меню",
+                    "◀️",
+                    "back",
+                    style=None,
+                    callback_data="main_menu",
+                )
+            ],
+        ]
+    )
+
+
+def info_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                make_btn(
+                    "Сдать куки (-25% от StarPets)",
+                    "🍪",
+                    "cookie",
+                    style="primary",
+                    callback_data="start_sell",
+                )
+            ],
+            [
+                make_btn(
+                    "Профиль",
+                    "👤",
+                    "profile",
+                    style=None,
+                    callback_data="profile",
+                ),
+                make_btn(
+                    "Назад",
+                    "◀️",
+                    "back",
+                    style=None,
+                    callback_data="main_menu",
+                ),
+            ],
         ]
     )
 
 
 def cancel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")]]
+        inline_keyboard=[
+            [make_btn("Отмена", "❌", "cross", style="danger", callback_data="cancel")]
+        ]
     )
 
 
@@ -103,10 +354,11 @@ def game_choice_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🐾 Adopt Me", callback_data="game:Adopt Me"),
-                InlineKeyboardButton(text="🔪 MM2", callback_data="game:MM2"),
+                # В Telegram Bot API нет бежевого стиля (только primary/success/danger и стандартный)
+                make_btn("Adopt Me", "🐾", "paw", style=None, callback_data="game:Adopt Me"),
+                make_btn("MM2", "🔪", "knife", style="danger", callback_data="game:MM2"),
             ],
-            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+            [make_btn("Отмена", "❌", "cross", style="danger", callback_data="cancel")],
         ]
     )
 
@@ -115,10 +367,10 @@ def owner_choice_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="👤 Свой аккаунт", callback_data="owner:own"),
-                InlineKeyboardButton(text="👥 Чужой аккаунт", callback_data="owner:foreign"),
+                make_btn("Свой аккаунт", "🛡️", "own_acc", style="success", callback_data="owner:own"),
+                make_btn("Чужой аккаунт", "⚠️", "foreign_acc", style="danger", callback_data="owner:foreign"),
             ],
-            [InlineKeyboardButton(text="« Назад к выбору игры", callback_data="back_to_game")],
+            [make_btn("Назад к выбору игры", "◀️", "back", style=None, callback_data="back_to_game")],
         ]
     )
 
@@ -127,13 +379,16 @@ def submit_confirm_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(
-                    text=f"✅ Подтверждаю: лута от ${MIN_LOOT_USD:.0f}+",
+                make_btn(
+                    f"Подтверждаю: лута от ${MIN_LOOT_USD:.0f}+",
+                    "✅",
+                    "confirm",
+                    style="success",
                     callback_data="confirm_submit",
                 )
             ],
-            [InlineKeyboardButton(text="« Назад", callback_data="back_to_owner")],
-            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+            [make_btn("Назад", "◀️", "back", style=None, callback_data="back_to_owner")],
+            [make_btn("Отмена", "❌", "cross", style="danger", callback_data="cancel")],
         ]
     )
 
@@ -142,18 +397,27 @@ def admin_order_kb(user_id: int, order_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(
-                    text="💳 Чек Crypto Bot",
+                make_btn(
+                    "Чек Crypto Bot",
+                    "💎",
+                    "cryptobot",
+                    style="primary",
                     callback_data=f"admin_pay:CryptoBot:{user_id}:{order_id}",
                 ),
-                InlineKeyboardButton(
-                    text="🚀 Чек xRocket",
+                make_btn(
+                    "Чек xRocket",
+                    "🚀",
+                    "xrocket",
+                    style="success",
                     callback_data=f"admin_pay:xRocket:{user_id}:{order_id}",
                 ),
             ],
             [
-                InlineKeyboardButton(
-                    text="🚫 Отклонить заявку",
+                make_btn(
+                    "Отклонить заявку",
+                    "❌",
+                    "cross",
+                    style="danger",
                     callback_data=f"admin_reject:{user_id}:{order_id}",
                 )
             ],
@@ -164,8 +428,73 @@ def admin_order_kb(user_id: int, order_id: int) -> InlineKeyboardMarkup:
 def admin_cancel_pay_kb(order_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="❌ Отмена выдачи чека", callback_data=f"admin_pay_cancel:{order_id}")]
+            [
+                make_btn(
+                    "Отмена выдачи чека",
+                    "❌",
+                    "cross",
+                    style="danger",
+                    callback_data=f"admin_pay_cancel:{order_id}",
+                )
+            ]
         ]
+    )
+
+
+def claim_check_kb(provider_name: str, check_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                make_btn(
+                    f"Забрать чек ({provider_name})",
+                    "💰",
+                    "money",
+                    style="success",
+                    url=check_url,
+                )
+            ]
+        ]
+    )
+
+
+# ================= ТЕКСТ ГЛАВНОГО МЕНЮ =================
+def build_welcome_text() -> str:
+    return (
+        f"{tg_emoji('cookie', '👋')} <b>Добро пожаловать в бота по скупке Adopt Me и MM2!</b>\n\n"
+        "📉 <b>Курс скупки:</b> <code>-25%</code> от цены на сайте <b>StarPets</b>.\n"
+        f"💰 <b>Минимальная сумма лута:</b> на каждом аккаунте должно быть лута <b>больше чем на ${MIN_LOOT_USD:.0f}</b> по StarPets (пустые и дешёвые куки отклоняются).\n"
+        f"📄 <b>Лимит загрузки:</b> можно отправить один кук текстом или <b>.TXT файл</b> — максимум <b>{MAX_COOKIES_PER_BATCH} куков</b> в одном файле.\n\n"
+        "⚡ <b>Моментальная выплата:</b> после передачи куки вы получаете свои деньги "
+        "<b>сразу после подсчёта модерацией</b> — ждать продажи на сайте StarPets <b>не нужно</b>!\n"
+        "💳 Выплаты приходят чеком <b>Crypto Bot</b> или <b>xRocket</b> прямо сюда."
+    )
+
+
+# ================= КОМАНДА /emoji ДЛЯ ПОЛУЧЕНИЯ ID =================
+@router.message(Command("emoji"))
+async def cmd_get_emoji_ids(message: Message):
+    source = message.reply_to_message if message.reply_to_message else message
+    src_text = source.text or source.caption or ""
+    entities = source.entities or source.caption_entities or []
+
+    found = []
+    for ent in entities:
+        if ent.type == "custom_emoji" and ent.custom_emoji_id:
+            symbol = src_text[ent.offset : ent.offset + ent.length]
+            found.append(f"{symbol} → <code>{ent.custom_emoji_id}</code>")
+
+    if not found:
+        await message.reply(
+            "Отправь команду вместе с анимированными премиум-эмодзи в одном сообщении, например:\n"
+            "<code>/emoji</code> [сюда вставь нужные анимированные эмодзи]\n\n"
+            "Либо ответь командой <code>/emoji</code> на сообщение с такими эмодзи."
+        )
+        return
+
+    await message.reply(
+        "🎨 <b>Найденные ID анимированных эмодзи:</b>\n\n"
+        + "\n".join(found)
+        + "\n\n<i>Скопируй нужные ID в словарь BUTTON_EMOJI_IDS в начале bot.py.</i>"
     )
 
 
@@ -384,12 +713,8 @@ async def check_roblox_cookie(cookie: str, game: str) -> Tuple[bool, dict, str]:
         return False, {}, "Ошибка подключения к API Roblox"
 
 
-# ================= СОЗДАНИЕ / ПАРСИНГ ЧЕКОВ =================
+# ================= СОЗДАНИЕ / ПАРСИНГ ЧЕКОВ И КОНВЕРТАЦИЯ В USD =================
 def parse_moderator_check_command(text: str) -> Optional[Tuple[str, str, str]]:
-    """
-    Принимает любую положительную сумму и валюту:
-    @send 15.5 usdt | @send 100 udst | @send 42 | @xrocket 3,25 ton
-    """
     if not text:
         return None
     match = re.fullmatch(
@@ -429,10 +754,6 @@ def _is_expected_inline_bot(message: Message, expected_provider: str) -> bool:
 
 
 def _is_valid_check_url(url: str, expected_provider: str) -> bool:
-    """
-    Строго проверяет, что URL — именно ссылка активации чека (с ?start= или ?startapp=),
-    а не ссылка на новостной канал вроде t.me/CryptoBotRU.
-    """
     if not url:
         return False
     try:
@@ -448,29 +769,19 @@ def _is_valid_check_url(url: str, expected_provider: str) -> bool:
     allowed_bots = CRYPTOBOT_BOTS if expected_provider == "CryptoBot" else XROCKET_BOTS
     has_check_param = bool(qs.get("start") or qs.get("startapp"))
 
-    # Обычные ссылки https://t.me/send?start=CQ... или https://t.me/send/app?startapp=...
     if scheme in ("http", "https") and host in ("t.me", "telegram.me", "telegram.dog"):
         if not path_parts:
             return False
-        bot_username = path_parts[0]
-        if bot_username not in allowed_bots:
-            return False
-        return has_check_param
+        return path_parts[0] in allowed_bots and has_check_param
 
-    # Диплинки tg://resolve?domain=send&start=CQ...
     if scheme == "tg" and host == "resolve":
         domains = [d.lower() for d in qs.get("domain", [])]
-        if any(d in allowed_bots for d in domains) and has_check_param:
-            return True
+        return any(d in allowed_bots for d in domains) and has_check_param
 
     return False
 
 
 def extract_inline_check_url(message: Message, expected_provider: str) -> Optional[str]:
-    """
-    Ищет настоящую ссылку активации чека ТОЛЬКО в кнопках (и при необходимости в URL-сущностях,
-    строго проходящих _is_valid_check_url). Ссылки на каналы (t.me/CryptoBotRU) игнорируются.
-    """
     if message.reply_markup and message.reply_markup.inline_keyboard:
         for row in message.reply_markup.inline_keyboard:
             for btn in row:
@@ -505,6 +816,34 @@ def extract_inline_check_amount(message: Message) -> str:
     if match:
         return f"{match.group(1).replace(',', '.')} {match.group(2).upper()}"
     return ""
+
+
+async def estimate_amount_in_usd(amount_label: str) -> float:
+    """Переводит сумму выплаты в USD для статистики профиля."""
+    if not amount_label:
+        return 0.0
+    match = re.search(r"(\d+(?:[.,]\d+)?)\s*([A-Za-z]+)", amount_label)
+    if not match:
+        return 0.0
+    try:
+        val = float(match.group(1).replace(",", "."))
+    except ValueError:
+        return 0.0
+    asset = ASSET_ALIASES.get(match.group(2).upper(), match.group(2).upper())
+
+    if asset in ("USDT", "USDC", "USD"):
+        return round(val, 2)
+
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
+            async with session.get(f"https://api.binance.com/api/v3/ticker/price?symbol={asset}USDT") as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    price = float(data.get("price") or 0.0)
+                    return round(val * price, 2)
+    except Exception:
+        pass
+    return 0.0
 
 
 async def create_cryptobot_check(amount_str: str, asset: str, pin_user_id: int) -> Tuple[Optional[str], str]:
@@ -572,35 +911,61 @@ def clear_pending_inline_for_order(order_id: int):
 # ================= ХЭНДЛЕРЫ ПОЛЬЗОВАТЕЛЯ =================
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
+    ensure_user(message.from_user)
     await state.clear()
-    welcome_text = (
-        "👋 <b>Добро пожаловать в бота по скупке Adopt Me и MM2!</b>\n\n"
-        "📉 <b>Курс скупки:</b> <code>-25%</code> от цены на сайте <b>StarPets</b>.\n"
-        f"💰 <b>Минимальная сумма лута:</b> на каждом аккаунте должно быть лута <b>больше чем на ${MIN_LOOT_USD:.0f}</b> по StarPets (пустые и дешёвые куки отклоняются).\n"
-        f"📄 <b>Лимит загрузки:</b> можно отправить один кук текстом или <b>.TXT файл</b> — максимум <b>{MAX_COOKIES_PER_BATCH} куков</b> в одном файле.\n\n"
-        "⚡ <b>Моментальная выплата:</b> после передачи куки вы получаете свои деньги "
-        "<b>сразу после подсчёта модерацией</b> — ждать продажи на сайте StarPets <b>не нужно</b>!\n"
-        "💳 Выплаты приходят чеком <b>Crypto Bot</b> или <b>xRocket</b> прямо сюда."
+    await message.answer(build_welcome_text(), reply_markup=main_menu_kb())
+
+
+@router.callback_query(F.data == "main_menu")
+async def cb_main_menu(callback: CallbackQuery, state: FSMContext):
+    ensure_user(callback.from_user)
+    await state.clear()
+    await callback.message.edit_text(build_welcome_text(), reply_markup=main_menu_kb())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "profile")
+async def cb_profile(callback: CallbackQuery, state: FSMContext):
+    ensure_user(callback.from_user)
+    await state.clear()
+
+    user = callback.from_user
+    stats = get_user_profile(user.id)
+    joined_str, days_in_bot = format_joined_date(stats["joined_at"])
+    uname_line = f" (@{html.escape(user.username)})" if user.username else ""
+
+    text = (
+        f"{tg_emoji('profile', '👤')} <b>Ваш профиль</b>\n\n"
+        f"• <b>Пользователь:</b> {html.escape(user.full_name)}{uname_line}\n"
+        f"• <b>ID:</b> <code>{user.id}</code>\n"
+        f"• <b>В боте с:</b> <b>{joined_str}</b> ({days_in_bot} дн.)\n\n"
+        f"📊 <b>Статистика скупки:</b>\n"
+        f"• <b>Залито аккаунтов:</b> <b>{stats['accounts_submitted']} шт.</b>\n"
+        f"• <b>Оплаченных заявок:</b> <b>{stats['paid_orders']}</b>\n"
+        f"• <b>Получено выплат:</b> <b>${stats['earned_usd']:.2f}</b>"
     )
-    await message.answer(welcome_text, reply_markup=main_menu_kb())
+    await callback.message.edit_text(text, reply_markup=profile_kb())
+    await callback.answer()
 
 
 @router.callback_query(F.data == "info")
 async def cb_info(callback: CallbackQuery):
+    ensure_user(callback.from_user)
     text = (
-        "📌 <b>Условия и порядок скупки:</b>\n\n"
+        f"{tg_emoji('question', '📌')} <b>Условия и порядок скупки:</b>\n\n"
         f"1️⃣ Отправляете кук текстом или <b>.TXT файл</b> (максимум <b>{MAX_COOKIES_PER_BATCH} куков</b> в одном файле).\n"
         f"2️⃣ <b>Важно:</b> на каждом отправленном аккаунте должно быть лута <b>больше чем на ${MIN_LOOT_USD:.0f}</b> по ценам StarPets. Аккаунты с лутом меньше ${MIN_LOOT_USD:.0f} не скупаются и отклоняются.\n"
         "3️⃣ Выбираете игру (<b>Adopt Me</b> или <b>MM2</b>) и тип аккаунта.\n"
         "4️⃣ Модерация проверяет инвентарь, считает сумму по <b>StarPets -25%</b> и сразу отправляет чек <b>Crypto Bot</b> или <b>xRocket</b>.\n\n"
         "⏳ <b>Ждать продажи вещей на StarPets не нужно</b> — выплата сразу после подсчёта!"
     )
-    await callback.message.edit_text(text, reply_markup=main_menu_kb())
+    await callback.message.edit_text(text, reply_markup=info_kb())
     await callback.answer()
 
 
 @router.callback_query(F.data == "cancel")
 async def cb_cancel(callback: CallbackQuery, state: FSMContext):
+    ensure_user(callback.from_user)
     await state.clear()
     await callback.message.edit_text("❌ Действие отменено.", reply_markup=main_menu_kb())
     await callback.answer()
@@ -608,9 +973,10 @@ async def cb_cancel(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "start_sell")
 async def cb_start_sell(callback: CallbackQuery, state: FSMContext):
+    ensure_user(callback.from_user)
     await state.set_state(SellStates.waiting_cookie)
     await callback.message.edit_text(
-        f"🔑 <b>Отправьте кук текстом или прикрепите .TXT файл (максимум {MAX_COOKIES_PER_BATCH} куков в одном файле).</b>\n\n"
+        f"{tg_emoji('cookie', '🍪')} <b>Отправьте кук текстом или прикрепите .TXT файл (максимум {MAX_COOKIES_PER_BATCH} куков в одном файле).</b>\n\n"
         f"⚠️ <b>ОБЯЗАТЕЛЬНОЕ УСЛОВИЕ:</b>\n"
         f"На каждом куке должно быть лута <b>больше чем на ${MIN_LOOT_USD:.0f}</b> по ценам <b>StarPets</b>! "
         f"Не отправляйте пустые аккаунты или инвентари дешевле ${MIN_LOOT_USD:.0f} — они будут отклонены.\n\n"
@@ -623,6 +989,7 @@ async def cb_start_sell(callback: CallbackQuery, state: FSMContext):
 
 
 async def receive_cookies_batch(message: Message, state: FSMContext, cookies: List[str]):
+    ensure_user(message.from_user)
     if not cookies:
         await message.answer(
             "⚠️ Не найдено ни одного кука в формате:\n"
@@ -777,7 +1144,7 @@ async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext):
 
 
 async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
-    global order_counter
+    ensure_user(callback.from_user)
     data = await state.get_data()
     cookies: List[str] = data.get("cookies") or []
     game: str = data.get("game", "Adopt Me")
@@ -819,9 +1186,7 @@ async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
         )
         return
 
-    order_counter += 1
-    order_id = order_counter
-
+    order_id = next_order_id()
     user = callback.from_user
     tg_username = f"@{user.username}" if user.username else "без username"
     owner_label = "Свой аккаунт" if owner_type == "own" else "Чужой аккаунт (⚠️ БУДЕТ ТЕРМНУТ)"
@@ -868,6 +1233,7 @@ async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
             text=admin_text,
             reply_markup=admin_order_kb(user.id, order_id),
         )
+        add_submitted_accounts(user.id, len(valid_profiles))
         active_orders[order_id] = {
             "status": "open",
             "user_id": user.id,
@@ -1003,14 +1369,13 @@ async def deliver_check_and_close(
         "не дожидаясь продажи вещей на StarPets.\n"
         "Нажмите кнопку ниже, чтобы забрать деньги:"
     )
-    claim_kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"💰 Забрать чек ({provider_name})", url=check_url)]
-        ]
-    )
 
     try:
-        await bot.send_message(chat_id=target_user_id, text=user_text, reply_markup=claim_kb)
+        await bot.send_message(
+            chat_id=target_user_id,
+            text=user_text,
+            reply_markup=claim_check_kb(provider_name, check_url),
+        )
     except Exception as exc:
         await bot.send_message(
             chat_id=ADMIN_CHAT_ID,
@@ -1020,6 +1385,9 @@ async def deliver_check_and_close(
 
     order["status"] = "paid"
     clear_pending_inline_for_order(order_id)
+
+    earned_usd = await estimate_amount_in_usd(amount_label)
+    add_user_payout(target_user_id, earned_usd)
 
     names_preview = html.escape(", ".join(order["usernames"]))
     await close_admin_order_message(
@@ -1106,7 +1474,6 @@ async def process_admin_check(message: Message, state: FSMContext):
         else html.escape(message.from_user.full_name if message.from_user else "Модератор")
     )
 
-    # 1. Проверяем, есть ли уже готовая ссылка активации чека (?start= / ?startapp=)
     inline_url = extract_inline_check_url(message, expected_provider)
     if inline_url:
         amount_label = extract_inline_check_amount(message)
@@ -1125,8 +1492,6 @@ async def process_admin_check(message: Message, state: FSMContext):
         )
         return
 
-    # 2. Если сообщение отправлено через @send / @xrocket, но кнопка ещё грузится —
-    #    не трогаем сообщение и ждём его редактирования (edited_message)
     if _is_expected_inline_bot(message, expected_provider):
         pending_inline_checks[(message.chat.id, message.message_id)] = {
             "order_id": order_id,
@@ -1144,7 +1509,6 @@ async def process_admin_check(message: Message, state: FSMContext):
         )
         return
 
-    # 3. Обычный текст в формате "@send 15.5 usdt" / "@xrocket 3 ton" (автосоздание через API)
     parsed = parse_moderator_check_command(message.text or "")
     if not parsed:
         await message.reply(
@@ -1188,9 +1552,6 @@ async def process_admin_check(message: Message, state: FSMContext):
 
 @router.edited_message()
 async def process_edited_inline_check(message: Message):
-    """
-    Ловит момент, когда @send / @xrocket дописывает в инлайн-сообщение настоящую кнопку с ?start=CQ...
-    """
     key = (message.chat.id, message.message_id)
     pending = pending_inline_checks.get(key)
     if not pending:
@@ -1221,6 +1582,7 @@ async def process_edited_inline_check(message: Message):
 
 
 async def main():
+    init_db()
     print("Бот запущен...")
     await dp.start_polling(bot)
 
