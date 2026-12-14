@@ -16,10 +16,12 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BotCommand,
     BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MenuButtonCommands,
     Message,
     User,
 )
@@ -27,6 +29,7 @@ from aiogram.types import (
 # ================= НАСТРОЙКИ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_СЮДА_ТОКЕН_БОТА")
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "123456789"))
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "qwerzyx").lstrip("@")
 DB_PATH = os.getenv("DB_PATH", "bot_data.db")
 
 MAX_COOKIES_PER_BATCH = int(os.getenv("MAX_COOKIES_PER_BATCH", "10"))
@@ -40,11 +43,10 @@ COOKIE_PREFIX = "_|WARNING:-DO-NOT-SHARE-THIS.--"
 MAX_TXT_SIZE_BYTES = 5 * 1024 * 1024  # 5 МБ
 MSK_TZ = timezone(timedelta(hours=3))
 
-# Вставь сюда ID анимированных эмодзи (узнать ID можно командой /emoji прямо в боте).
-# Пока значение пустое "", кнопка автоматически показывает обычный запасной эмодзи без ошибок.
 BUTTON_EMOJI_IDS: Dict[str, str] = {
     "cookie": "5454017890736945389",       # 🍪 Сдать куки
     "question": "5436113877181941026",     # ❓ Условия и лимиты
+    "support": "5436113877181941026",      # 💬 Поддержка
     "profile": "5258011929993026890",      # 👤 Профиль
     "cross": "5210952531676504517",        # ❌ Отмена / Отклонить
     "paw": "5370600030891698674",          # 🐾 Adopt Me
@@ -281,6 +283,40 @@ def main_menu_kb() -> InlineKeyboardMarkup:
                     callback_data="info",
                 ),
             ],
+            [
+                make_btn(
+                    "Поддержка",
+                    "💬",
+                    "support",
+                    style=None,
+                    callback_data="support",
+                )
+            ],
+        ]
+    )
+
+
+def support_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                make_btn(
+                    f"Перейти в чат с @{SUPPORT_USERNAME}",
+                    "✅",
+                    "confirm",
+                    style="success",
+                    url=f"https://t.me/{SUPPORT_USERNAME}",
+                )
+            ],
+            [
+                make_btn(
+                    "Назад",
+                    "◀️",
+                    "back",
+                    style=None,
+                    callback_data="main_menu",
+                )
+            ],
         ]
     )
 
@@ -331,12 +367,21 @@ def info_kb() -> InlineKeyboardMarkup:
                     callback_data="profile",
                 ),
                 make_btn(
+                    "Поддержка",
+                    "💬",
+                    "support",
+                    style=None,
+                    callback_data="support",
+                ),
+            ],
+            [
+                make_btn(
                     "Назад",
                     "◀️",
                     "back",
                     style=None,
                     callback_data="main_menu",
-                ),
+                )
             ],
         ]
     )
@@ -354,7 +399,6 @@ def game_choice_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                # В Telegram Bot API нет бежевого стиля (только primary/success/danger и стандартный)
                 make_btn("Adopt Me", "🐾", "paw", style=None, callback_data="game:Adopt Me"),
                 make_btn("MM2", "🔪", "knife", style="danger", callback_data="game:MM2"),
             ],
@@ -461,7 +505,8 @@ def claim_check_kb(provider_name: str, check_url: str) -> InlineKeyboardMarkup:
 def build_welcome_text() -> str:
     return (
         f"{tg_emoji('cookie', '👋')} <b>Добро пожаловать в бота по скупке Adopt Me и MM2!</b>\n\n"
-        "📉 <b>Курс скупки:</b> <code>-25%</code> от цены на сайте <b>StarPets</b>.\n"
+        "📉 <b>Курс скупки:</b> базово <code>-25%</code> от цены на сайте <b>StarPets</b> "
+        "<i>(итоговый курс может варьироваться в зависимости от ликвидности петов/предметов и их value)</i>.\n"
         f"💰 <b>Минимальная сумма лута:</b> на каждом аккаунте должно быть лута <b>больше чем на ${MIN_LOOT_USD:.0f}</b> по StarPets (пустые и дешёвые куки отклоняются).\n"
         f"📄 <b>Лимит загрузки:</b> можно отправить один кук текстом или <b>.TXT файл</b> — максимум <b>{MAX_COOKIES_PER_BATCH} куков</b> в одном файле.\n\n"
         "⚡ <b>Моментальная выплата:</b> после передачи куки вы получаете свои деньги "
@@ -924,6 +969,19 @@ async def cb_main_menu(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+@router.callback_query(F.data == "support")
+async def cb_support(callback: CallbackQuery, state: FSMContext):
+    ensure_user(callback.from_user)
+    await state.clear()
+    text = (
+        f"{tg_emoji('support', '💬')} <b>Поддержка</b>\n\n"
+        f"Перед обращением убедитесь, что вы ознакомились с разделом <b>«Условия и лимиты»</b>.\n"
+        f"Если у вас есть вопрос по заявке, оценке инвентаря или выплате — подтвердите переход в личный чат с поддержкой <b>@{html.escape(SUPPORT_USERNAME)}</b>."
+    )
+    await callback.message.edit_text(text, reply_markup=support_confirm_kb())
+    await callback.answer()
+
+
 @router.callback_query(F.data == "profile")
 async def cb_profile(callback: CallbackQuery, state: FSMContext):
     ensure_user(callback.from_user)
@@ -956,7 +1014,9 @@ async def cb_info(callback: CallbackQuery):
         f"1️⃣ Отправляете кук текстом или <b>.TXT файл</b> (максимум <b>{MAX_COOKIES_PER_BATCH} куков</b> в одном файле).\n"
         f"2️⃣ <b>Важно:</b> на каждом отправленном аккаунте должно быть лута <b>больше чем на ${MIN_LOOT_USD:.0f}</b> по ценам StarPets. Аккаунты с лутом меньше ${MIN_LOOT_USD:.0f} не скупаются и отклоняются.\n"
         "3️⃣ Выбираете игру (<b>Adopt Me</b> или <b>MM2</b>) и тип аккаунта.\n"
-        "4️⃣ Модерация проверяет инвентарь, считает сумму по <b>StarPets -25%</b> и сразу отправляет чек <b>Crypto Bot</b> или <b>xRocket</b>.\n\n"
+        "4️⃣ Модерация проверяет инвентарь, считает сумму по <b>StarPets -25%</b> "
+        "<i>(курс может варьироваться в зависимости от ликвидности петов/предметов и их value)</i> "
+        "и сразу отправляет чек <b>Crypto Bot</b> или <b>xRocket</b>.\n\n"
         "⏳ <b>Ждать продажи вещей на StarPets не нужно</b> — выплата сразу после подсчёта!"
     )
     await callback.message.edit_text(text, reply_markup=info_kb())
@@ -979,7 +1039,8 @@ async def cb_start_sell(callback: CallbackQuery, state: FSMContext):
         f"{tg_emoji('cookie', '🍪')} <b>Отправьте кук текстом или прикрепите .TXT файл (максимум {MAX_COOKIES_PER_BATCH} куков в одном файле).</b>\n\n"
         f"⚠️ <b>ОБЯЗАТЕЛЬНОЕ УСЛОВИЕ:</b>\n"
         f"На каждом куке должно быть лута <b>больше чем на ${MIN_LOOT_USD:.0f}</b> по ценам <b>StarPets</b>! "
-        f"Не отправляйте пустые аккаунты или инвентари дешевле ${MIN_LOOT_USD:.0f} — они будут отклонены.\n\n"
+        f"Не отправляйте пустые аккаунты или инвентари дешевле ${MIN_LOOT_USD:.0f} — они будут отклонены.\n"
+        "📉 <i>Базовый курс -25% от StarPets (может варьироваться в зависимости от ликвидности петов и value).</i>\n\n"
         "Формат кука:\n"
         "<code>_|WARNING:-DO-NOT-SHARE-THIS.--...</code>\n\n"
         "⚡ Деньги выплачиваются <b>сразу после подсчёта модерацией</b> — ждать продажи на StarPets не нужно.",
@@ -1013,7 +1074,7 @@ async def receive_cookies_batch(message: Message, state: FSMContext, cookies: Li
     await message.answer(
         f"📥 Загружено куков: <b>{len(cookies)} из {MAX_COOKIES_PER_BATCH}</b>\n"
         f"💰 Напоминание: на каждом куке должно быть лута <b>больше ${MIN_LOOT_USD:.0f}</b> по StarPets.\n\n"
-        "🎮 <b>Выберите игру для скупки (-25% от StarPets):</b>",
+        "🎮 <b>Выберите игру для скупки (базово -25% от StarPets):</b>",
         reply_markup=game_choice_kb(),
     )
 
@@ -1076,7 +1137,7 @@ async def handle_direct_cookie_text(message: Message, state: FSMContext):
 async def cb_back_to_game(callback: CallbackQuery, state: FSMContext):
     await state.set_state(SellStates.choosing_game)
     await callback.message.edit_text(
-        "🎮 <b>Выберите игру для скупки (-25% от StarPets):</b>",
+        "🎮 <b>Выберите игру для скупки (базово -25% от StarPets):</b>",
         reply_markup=game_choice_kb(),
     )
     await callback.answer()
@@ -1129,7 +1190,8 @@ async def cb_owner_chosen(callback: CallbackQuery, state: FSMContext):
         f"{foreign_block}"
         f"💰 <b>ПОДТВЕРЖДЕНИЕ ТРЕБОВАНИЙ ПО ЛУТУ:</b>\n"
         f"• Игра: <b>{html.escape(game)}</b>\n"
-        f"• Куков к отправке: <b>{cookies_count}</b>\n\n"
+        f"• Куков к отправке: <b>{cookies_count}</b>\n"
+        "• Курс: базово <b>-25% от StarPets</b> <i>(может варьироваться в зависимости от ликвидности петов и value)</i>\n\n"
         f"⚠️ Мы принимаем только аккаунты, на которых лута <b>БОЛЬШЕ ЧЕМ НА ${MIN_LOOT_USD:.0f}</b> по ценам <b>StarPets</b>.\n"
         f"Если на куке меньше ${MIN_LOOT_USD:.0f} — заявка будет отклонена модерацией.\n\n"
         "Нажмите кнопку ниже, чтобы подтвердить и отправить куки на проверку:",
@@ -1214,7 +1276,7 @@ async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
         f"🔥 <b>НОВАЯ ЗАЯВКА НА СКУП #{order_id}</b>\n\n"
         f"👤 <b>Продавец:</b> {html.escape(user.full_name)} ({tg_username})\n"
         f"🆔 <b>TG ID:</b> <code>{user.id}</code>\n"
-        f"🎮 <b>Игра:</b> {html.escape(game)} (-25% от StarPets)\n"
+        f"🎮 <b>Игра:</b> {html.escape(game)} (базово -25% от StarPets)\n"
         f"📌 <b>Тип аккаунта:</b> {owner_label}\n"
         f"💰 <b>Заявлено продавцом:</b> лут &gt; ${MIN_LOOT_USD:.0f}\n\n"
         f"🤖 <b>Валидные аккаунты ({len(valid_profiles)} шт.):</b>\n"
@@ -1259,7 +1321,7 @@ async def process_batch_and_send(callback: CallbackQuery, state: FSMContext):
         "\n<b>Аккаунты в работе:</b>\n" + "\n".join(accepted_names),
         (
             f"\n⚡ Если лута больше <b>${MIN_LOOT_USD:.0f}</b> по StarPets, модератор "
-            "посчитает сумму по <b>-25%</b> и сразу отправит вам чек <b>Crypto Bot</b> или <b>xRocket</b> — "
+            "посчитает сумму с учётом ликвидности и value и сразу отправит вам чек <b>Crypto Bot</b> или <b>xRocket</b> — "
             "ждать продажи на сайте StarPets <b>не нужно</b>!"
         ),
     ]
@@ -1583,6 +1645,12 @@ async def process_edited_inline_check(message: Message):
 
 async def main():
     init_db()
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start", description="Главное меню"),
+        ]
+    )
+    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     print("Бот запущен...")
     await dp.start_polling(bot)
 
